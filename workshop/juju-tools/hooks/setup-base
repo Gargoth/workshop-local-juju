@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Disable background apt and snap auto-upgrades first: on fresh Ubuntu 24.04 VMs,
+# unattended-upgrades + needrestart can hold the dpkg lock or restart lxd-agent
+# (killing workshop sessions with SIGHUP/129), systemd-resolved, or containerd.
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y ca-certificates curl git jq nftables python3 python3-pip skopeo
+timeout 300 snap wait system seed.loaded
+snap refresh --hold
+
+install_snap() {
+  local name=$1 channel=$2 version_pattern=$3 tracking version listing
+  shift 3
+  if listing=$(snap list "$name" 2>/dev/null); then
+    tracking=$(snap info "$name" | awk '$1 == "tracking:" {print $2; exit}')
+    version=$(awk 'NR == 2 {print $2}' <<<"$listing")
+    if [[ $tracking != "$channel" || ! $version =~ $version_pattern ]]; then
+      echo "Snap $name version '${version:-unknown}' tracks '${tracking:-unknown}'; expected $channel with version matching $version_pattern. Inspect and change it manually before retrying." >&2
+      return 1
+    fi
+  else
+    snap install "$name" --channel="$channel" "$@"
+  fi
+}
+
+install_snap lxd 6/stable '^v?6([.+-]|$)'
+install_snap microk8s 1.32/stable '^v?1\.32([.+-]|$)' --classic
+install_snap juju 3.6/stable '^v?3\.6([.+-]|$)'
+install_snap terraform latest/stable '.+' --classic
+usermod -aG lxd,microk8s workshop
+
+# Install workshop-local-juju from GitHub (override ref via WORKSHOP_LOCAL_JUJU_REF).
+WORKSHOP_LOCAL_JUJU_REF="${WORKSHOP_LOCAL_JUJU_REF:-main}"
+pip3 install --break-system-packages --no-deps \
+  "git+https://github.com/canonical/workshop-local-juju.git@${WORKSHOP_LOCAL_JUJU_REF}"
