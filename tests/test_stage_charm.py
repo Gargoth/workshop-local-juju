@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from workshop_local_juju.stage_charm import stage_and_deploy_charm
+from workshop_local_juju.state import LocalJujuError
 
 
 @pytest.mark.parametrize(("exists", "exit_code"), [(False, 0), (True, 0), (False, 23)])
@@ -63,3 +64,45 @@ else:
     else:
         assert args[args.index("--num-units") + 1] == "2"
     assert sibling.read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.parametrize("bad_prefix", ["../escape", "sub/dir", ""])
+def test_stage_charm_rejects_unsafe_prefix(tmp_path: Path, bad_prefix: str) -> None:
+    """Unsafe staging prefixes cannot create or delete directories outside $HOME."""
+    with pytest.raises(LocalJujuError, match="Invalid staging prefix"):
+        stage_and_deploy_charm(
+            charm_path=tmp_path / "a.charm",
+            app_name="app",
+            model="m",
+            resources=[],
+            prefix=bad_prefix,
+        )
+
+
+def test_stage_charm_surfaces_status_stderr_and_handles_null_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Failed juju status prints stderr while preserving exit code, and null JSON deploys."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    charm = tmp_path / "a.charm"
+    charm.write_text("x", encoding="utf-8")
+    juju = tmp_path / "juju"
+    juju.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "if sys.argv[1] == 'status':\n"
+        "    if os.environ['MODE'] == 'fail':\n"
+        "        print('model not found', file=sys.stderr)\n"
+        "        sys.exit(2)\n"
+        "    print('null')\n",
+        encoding="utf-8",
+    )
+    juju.chmod(0o755)
+
+    monkeypatch.setenv("MODE", "fail")
+    assert stage_and_deploy_charm(charm_path=charm, app_name="app", model="m", resources=[]) == 2
+    assert "model not found" in capsys.readouterr().err
+
+    monkeypatch.setenv("MODE", "null")
+    assert stage_and_deploy_charm(charm_path=charm, app_name="app", model="m", resources=[]) == 0

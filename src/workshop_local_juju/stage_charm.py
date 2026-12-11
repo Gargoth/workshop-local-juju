@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from workshop_local_juju.state import LocalJujuError
+
+_PREFIX_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
 
 
 def stage_and_deploy_charm(
@@ -21,6 +25,8 @@ def stage_and_deploy_charm(
     prefix: str = "local-juju",
 ) -> int:
     """Copy charm_path into $HOME, run juju deploy or refresh, and always clean up."""
+    if not _PREFIX_RE.fullmatch(prefix):
+        raise LocalJujuError(f"Invalid staging prefix: {prefix!r}")
     staging_dir = Path(tempfile.mkdtemp(prefix=f"{prefix}-charm.", dir=Path.home()))
     exit_code = 0
     try:
@@ -34,10 +40,13 @@ def stage_and_deploy_charm(
             check=False,
         )
         if status_proc.returncode != 0:
+            if status_proc.stderr:
+                sys.stderr.write(status_proc.stderr)
             exit_code = status_proc.returncode
             return exit_code
 
-        apps = json.loads(status_proc.stdout).get("applications") or {}
+        parsed = json.loads(status_proc.stdout)
+        apps = (parsed.get("applications") or {}) if isinstance(parsed, dict) else {}
         resource_args: list[str] = []
         for item in resources:
             resource_args.extend(["--resource", item])
