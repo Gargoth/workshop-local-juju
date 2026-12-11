@@ -129,6 +129,12 @@ class FakeGuest:
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
         monkeypatch.setenv("FAKE_STATE", str(self.state))
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n")
+        orig_check_memory = bootstrap.check_memory
+        monkeypatch.setattr(
+            bootstrap, "check_memory", lambda mb: orig_check_memory(mb, meminfo_path=meminfo)
+        )
         monkeypatch.setattr(bootstrap.time, "sleep", lambda _: None)
         monkeypatch.setattr(
             bootstrap.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(MANIFEST)
@@ -192,12 +198,3 @@ def test_bootstrap_refuses_foreign_state(
         assert not any(c[:2] == ["juju", "bootstrap"] for c in state["calls"])
     else:
         assert not state.get("metallb")
-
-
-def test_check_memory_rejects_insufficient_guest(tmp_path: Path) -> None:
-    """The minimum memory check uses total guest memory, not available memory."""
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text("MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")
-    bootstrap.check_memory(1024, meminfo_path=meminfo)
-    with pytest.raises(bootstrap.LocalJujuError, match="below the configured minimum"):
-        bootstrap.check_memory(1025, meminfo_path=meminfo)

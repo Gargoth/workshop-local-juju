@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import ipaddress
 import json
 import os
@@ -18,7 +17,7 @@ from urllib.parse import urlsplit
 
 from workshop_local_juju.config import LocalJujuConfig, ResourceConfig
 from workshop_local_juju.network import select_bridge_subnet, verify_bridge
-from workshop_local_juju.state import LocalJujuError, StateLock, atomic_write, run_cmd
+from workshop_local_juju.state import LocalJujuError, StateLock, atomic_write, run_cmd, sha256_file
 
 _ADDON_WORKLOADS: dict[str, tuple[str, ...]] = {
     "dns": ("deployment/coredns", "-n", "kube-system"),
@@ -77,9 +76,9 @@ def _check_guest_guards() -> None:
         )
 
 
-def _kubectl(*args: str, input_text: str | None = None) -> str:
+def _kubectl(*args: str, input_text: str | None = None, retries: int = 10) -> str:
     last_error = ""
-    for attempt in range(1, 11):
+    for attempt in range(1, retries + 1):
         result = subprocess.run(
             ["sudo", "microk8s", "kubectl", *args, "--request-timeout=10s"],
             input=input_text,
@@ -90,7 +89,7 @@ def _kubectl(*args: str, input_text: str | None = None) -> str:
         if result.returncode == 0:
             return result.stdout
         last_error = (result.stderr or result.stdout or "").strip()
-        if attempt < 10:
+        if attempt < retries:
             time.sleep(2)
     raise LocalJujuError(f"microk8s kubectl {' '.join(args)} failed: {last_error}")
 
@@ -146,39 +145,34 @@ def _enable_addon(addon: str, timeout_seconds: int) -> None:
     )
 
 
-def _pod_pools() -> str:
-    for attempt in range(1, 91):
+def _pod_pools(timeout_seconds: int) -> str:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
         try:
-            raw = _kubectl("get", "ippools.crd.projectcalico.org", "-o", "json")
+            raw = _kubectl("get", "ippools.crd.projectcalico.org", "-o", "json", retries=1)
             if json.loads(raw).get("items"):
                 return raw
         except (LocalJujuError, ValueError):
             pass
-        if attempt < 90:
-            time.sleep(2)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     raise LocalJujuError(
         "Calico pod address pools did not become available; "
         "inspect 'sudo microk8s kubectl get ippools.crd.projectcalico.org'."
     )
 
 
-def _collect_network_inputs() -> tuple[str, str, str, str]:
+def _collect_network_inputs(timeout_seconds: int) -> tuple[str, str, str, str]:
     routes = run_cmd(["ip", "-j", "-4", "route", "show", "table", "all"]).stdout
     addresses = run_cmd(["ip", "-j", "-4", "address", "show"]).stdout
-    pod_pools = _pod_pools()
+    pod_pools = _pod_pools(timeout_seconds)
     api_args = run_cmd(["sudo", "cat", "/var/snap/microk8s/current/args/kube-apiserver"]).stdout
     return routes, addresses, pod_pools, api_args
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _ensure_lxd_bridge(config: LocalJujuConfig, timeout_seconds: int) -> tuple[str, str, str]:
+    """Initialize a fresh owned lxdbr0 bridge if absent, then verify ownership and non-overlap."""
     state = config.state_dir
     show = subprocess.run(
         ["sudo", "lxc", "network", "show", "lxdbr0"], capture_output=True, check=False
@@ -193,7 +187,7 @@ def _ensure_lxd_bridge(config: LocalJujuConfig, timeout_seconds: int) -> tuple[s
             raise LocalJujuError(
                 "LXD is not fresh; refusing to modify existing pools, networks, or instances."
             )
-        routes, addresses, pod_pools, api_args = _collect_network_inputs()
+        routes, addresses, pod_pools, api_args = _collect_network_inputs(timeout_seconds)
         bridge_address = select_bridge_subnet(routes, addresses, pod_pools, api_args)
         print(
             "The selected bridge subnet avoids visible guest routes, "
@@ -248,7 +242,7 @@ def _ensure_lxd_bridge(config: LocalJujuConfig, timeout_seconds: int) -> tuple[s
     bridge_address = addr_file.read_text(encoding="utf-8").strip()
     vip_range = range_file.read_text(encoding="utf-8").strip()
     raw_network = run_cmd(["sudo", "lxc", "query", "/1.0/networks/lxdbr0"]).stdout
-    routes, addresses, pod_pools, api_args = _collect_network_inputs()
+    routes, addresses, pod_pools, api_args = _collect_network_inputs(timeout_seconds)
     verify_bridge(
         owner=owner,
         raw_network=raw_network,
@@ -297,29 +291,36 @@ def _enable_addons_sequentially(resources: ResourceConfig) -> None:
     )
 
 
-def _ensure_metallb(config: LocalJujuConfig, owner: str, vip_range: str, timeout: int) -> None:
+def _ensure_metallb_manifest(config: LocalJujuConfig) -> Path:
+    """Download the pinned MetalLB manifest if missing and verify its SHA256 digest."""
     manifest = config.state_dir / f"metallb-{config.metallb.version}.yaml"
     expected_sha = config.metallb.sha256.lower()
     if not manifest.is_file():
+        with urllib.request.urlopen(config.metallb.url, timeout=30) as response:
+            data = response.read()
         fd, tmp_name = tempfile.mkstemp(prefix="metallb-download.", dir=config.state_dir)
         tmp_path = Path(tmp_name)
         try:
-            with urllib.request.urlopen(config.metallb.url, timeout=30) as response:
-                data = response.read()
-            os.chmod(tmp_path, 0o600)
             with os.fdopen(fd, "wb") as handle:
+                os.chmod(tmp_path, 0o600)
                 handle.write(data)
-            if _sha256_file(tmp_path) != expected_sha:
+            if sha256_file(tmp_path) != expected_sha:
                 raise LocalJujuError("Downloaded MetalLB manifest checksum mismatch.")
             os.replace(tmp_path, manifest)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
 
-    if _sha256_file(manifest) != expected_sha:
+    if sha256_file(manifest) != expected_sha:
         raise LocalJujuError(
             f"MetalLB manifest checksum mismatch: {manifest}; remove or inspect it before retrying."
         )
+    return manifest
+
+
+def _ensure_metallb(config: LocalJujuConfig, owner: str, vip_range: str, timeout: int) -> None:
+    """Apply MetalLB, wait for rollouts, verify pool ownership, and bind L2 to lxdbr0."""
+    manifest = _ensure_metallb_manifest(config)
 
     _kubectl("apply", "-f", str(manifest))
     run_cmd(
@@ -482,16 +483,9 @@ def _apply_controller_memory_limit(controller: str, limit: str) -> None:
         run_cmd(["sudo", "lxc", "config", "set", instance_id, "limits.memory", limit])
 
 
-def _ensure_controller_and_cloud(
-    config: LocalJujuConfig,
-    resources: ResourceConfig,
-    endpoint: str,
-    api_host: str,
-    api_port: int,
-    ca_data: str,
-) -> None:
+def _ensure_controller(config: LocalJujuConfig, resources: ResourceConfig) -> None:
+    """Bootstrap or verify the owned localhost Juju controller and apply its memory limit."""
     controller = config.juju.controller
-    cloud = config.juju.cloud
     state = config.state_dir
     controller_file = state / "controller"
     owner_file = state / "terraform-owner"
@@ -528,6 +522,19 @@ def _ensure_controller_and_cloud(
     run_cmd(["juju", "switch", f"{controller}:controller"])
     run_cmd(["juju", "status", "-m", f"{controller}:controller"])
 
+
+def _register_k8s_cloud(
+    config: LocalJujuConfig,
+    resources: ResourceConfig,
+    endpoint: str,
+    api_host: str,
+    api_port: int,
+    ca_data: str,
+) -> None:
+    """Probe MicroK8s TLS from controller machine 0 and register/verify the K8s cloud."""
+    controller = config.juju.controller
+    cloud = config.juju.cloud
+
     tls_probe = (
         "import base64, socket, ssl, sys\n"
         "host, port, ca_data = sys.argv[1:]\n"
@@ -551,9 +558,16 @@ def _ensure_controller_and_cloud(
         check=False,
     )
     if probe.returncode != 0:
-        raise LocalJujuError(f"Controller cannot reach and verify the MicroK8s API at {endpoint}.")
+        detail = probe.stderr.strip()
+        suffix = f": {detail}" if detail else ""
+        raise LocalJujuError(
+            f"Controller cannot reach and verify the MicroK8s API at {endpoint}{suffix}."
+        )
 
     kubeconfig_text = config.kubeconfig.read_text(encoding="utf-8")
+    storage_args = (
+        ["--storage", "microk8s-hostpath"] if "hostpath-storage" in resources.addons else []
+    )
     for target in ("client", "controller"):
         target_args = ["--client"] if target == "client" else ["--controller", controller]
         clouds = (
@@ -562,14 +576,7 @@ def _ensure_controller_and_cloud(
         )
         if cloud not in clouds:
             run_cmd(
-                [
-                    "juju",
-                    "add-k8s",
-                    cloud,
-                    *target_args,
-                    "--storage",
-                    "microk8s-hostpath",
-                ],
+                ["juju", "add-k8s", cloud, *target_args, *storage_args],
                 input_text=kubeconfig_text,
             )
         shown = json.loads(
@@ -637,5 +644,6 @@ def run_bootstrap(
         _enable_addons_sequentially(resources)
         _ensure_metallb(config, owner, vip_range, resources.wait_timeout_seconds)
         endpoint, api_host, api_port, ca_data = _ensure_kubeconfig(config)
-        _ensure_controller_and_cloud(config, resources, endpoint, api_host, api_port, ca_data)
+        _ensure_controller(config, resources)
+        _register_k8s_cloud(config, resources, endpoint, api_host, api_port, ca_data)
         print("Juju bootstrap complete. Terraform creates the application models.")
