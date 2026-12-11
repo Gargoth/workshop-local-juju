@@ -25,8 +25,14 @@ DEFAULT_ADDONS: tuple[str, ...] = (
 
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*$")
+_OCI_IMAGE_RE = re.compile(r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*$")
 _NFT_TABLE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _MEMORY_LIMIT_RE = re.compile(r"^[1-9][0-9]*(?:MiB|GiB|MB|GB|M|G|%)$")
+
+
+def _default_nft_table(project: str) -> str:
+    table = f"{project.replace('-', '_')}_local_access"
+    return f"p_{table}" if table[0].isdigit() else table
 
 
 class ConfigError(ValueError):
@@ -37,6 +43,17 @@ def _reject_unknown_keys(section: str, data: dict[str, object], allowed: set[str
     extra = sorted(set(data) - allowed)
     if extra:
         raise ConfigError(f"Unknown keys in [{section}]: {', '.join(extra)}")
+
+
+def _require_table(
+    data: dict[str, object], key: str, allowed: set[str], *, section: str | None = None
+) -> dict[str, object]:
+    label = section or key
+    value = data.get(key, {})
+    if not isinstance(value, dict):
+        raise ConfigError(f"[{label}] must be a table")
+    _reject_unknown_keys(label, value, allowed)
+    return value
 
 
 def _require_str(
@@ -221,7 +238,7 @@ class ArtifactConfig:
             raise ConfigError(f"Artifact '{self.name}' rock path must be relative to project root")
         if self.charm is not None and Path(self.charm).is_absolute():
             raise ConfigError(f"Artifact '{self.name}' charm path must be relative to project root")
-        if self.image is not None and not _IDENT_RE.fullmatch(self.image):
+        if self.image is not None and not _OCI_IMAGE_RE.fullmatch(self.image):
             raise ConfigError(f"Invalid artifact image name: {self.image!r}")
         if self.select not in {"single", "latest"}:
             raise ConfigError(f"Invalid artifact select mode: {self.select!r}")
@@ -275,11 +292,21 @@ class LocalJujuConfig:
         return (self.root / self.terraform.dir).resolve()
 
     @property
+    def terraform_state_path(self) -> Path:
+        if self.terraform.workspace == "default":
+            return self.terraform_dir / "terraform.tfstate"
+        return (
+            self.terraform_dir
+            / "terraform.tfstate.d"
+            / self.terraform.workspace
+            / "terraform.tfstate"
+        )
+
+    @property
     def resolved_access(self) -> AccessConfig:
         if self.access is not None:
             return self.access
-        default_table = f"{self.project.replace('-', '_')}_local_access"
-        return AccessConfig(nft_table=default_table)
+        return AccessConfig(nft_table=_default_nft_table(self.project))
 
     @property
     def nft_owner_comment(self) -> str:
@@ -294,6 +321,13 @@ def _parse_env_int(name: str, fallback: int) -> int:
         return int(raw)
     except ValueError as error:
         raise ConfigError(f"Environment variable {name} must be an integer, got {raw!r}") from error
+
+
+def _parse_env_str(name: str, fallback: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return fallback
+    return raw.strip()
 
 
 def load_config(config_path: Path | None = None) -> LocalJujuConfig:
@@ -323,21 +357,15 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
     )
     project = _require_str("root", raw, "project")
 
-    juju_raw = raw.get("juju") or {}
-    if not isinstance(juju_raw, dict):
-        raise ConfigError("[juju] must be a table")
-    _reject_unknown_keys("juju", juju_raw, {"controller", "cloud", "status_models"})
+    juju_raw = _require_table(raw, "juju", {"controller", "cloud", "status_models"})
     juju = JujuConfig(
         controller=_require_str("juju", juju_raw, "controller", "jaas-local"),
         cloud=_require_str("juju", juju_raw, "cloud", "mk8s"),
         status_models=_require_str_list("juju", juju_raw, "status_models", ()),
     )
 
-    tf_raw = raw.get("terraform") or {}
-    if not isinstance(tf_raw, dict):
-        raise ConfigError("[terraform] must be a table")
-    _reject_unknown_keys(
-        "terraform", tf_raw, {"dir", "workspace", "charm_paths_var", "charm_resources_var"}
+    tf_raw = _require_table(
+        raw, "terraform", {"dir", "workspace", "charm_paths_var", "charm_resources_var"}
     )
     terraform = TerraformConfig(
         dir=_require_str("terraform", tf_raw, "dir", "."),
@@ -348,35 +376,30 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
         ),
     )
 
-    reg_raw = raw.get("registry") or {}
-    if not isinstance(reg_raw, dict):
-        raise ConfigError("[registry] must be a table")
-    _reject_unknown_keys("registry", reg_raw, {"address"})
+    reg_raw = _require_table(raw, "registry", {"address"})
     registry = RegistryConfig(
         address=_require_str("registry", reg_raw, "address", "localhost:32000")
     )
 
-    mlb_raw = raw.get("metallb") or {}
-    if not isinstance(mlb_raw, dict):
-        raise ConfigError("[metallb] must be a table")
-    _reject_unknown_keys("metallb", mlb_raw, {"version", "url", "sha256"})
+    mlb_raw = _require_table(raw, "metallb", {"version", "url", "sha256"})
     version = _require_str("metallb", mlb_raw, "version", DEFAULT_METALLB_VERSION)
     default_url = (
         f"https://raw.githubusercontent.com/metallb/metallb/{version}"
         "/config/manifests/metallb-native.yaml"
     )
+    if (version != DEFAULT_METALLB_VERSION or "url" in mlb_raw) and "sha256" not in mlb_raw:
+        raise ConfigError(
+            "metallb.sha256 is required when customizing metallb.version or metallb.url"
+        )
     metallb = MetalLBConfig(
         version=version,
         url=_require_str("metallb", mlb_raw, "url", default_url),
         sha256=_require_str("metallb", mlb_raw, "sha256", DEFAULT_METALLB_SHA256),
     )
 
-    res_raw = raw.get("resources") or {}
-    if not isinstance(res_raw, dict):
-        raise ConfigError("[resources] must be a table")
-    _reject_unknown_keys(
+    res_raw = _require_table(
+        raw,
         "resources",
-        res_raw,
         {
             "min_memory_mb",
             "controller_constraints",
@@ -390,14 +413,14 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
             "WORKSHOP_LOCAL_JUJU_MIN_MEMORY_MB",
             _require_int("resources", res_raw, "min_memory_mb", 4096),
         ),
-        controller_constraints=os.environ.get(
+        controller_constraints=_parse_env_str(
             "WORKSHOP_LOCAL_JUJU_CONTROLLER_CONSTRAINTS",
             _require_str("resources", res_raw, "controller_constraints", ""),
-        ).strip(),
-        controller_memory_limit=os.environ.get(
+        ),
+        controller_memory_limit=_parse_env_str(
             "WORKSHOP_LOCAL_JUJU_CONTROLLER_MEMORY_LIMIT",
             _require_str("resources", res_raw, "controller_memory_limit", ""),
-        ).strip(),
+        ),
         wait_timeout_seconds=_parse_env_int(
             "WORKSHOP_LOCAL_JUJU_WAIT_TIMEOUT",
             _require_int("resources", res_raw, "wait_timeout_seconds", 600),
@@ -407,21 +430,15 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
 
     access: AccessConfig | None = None
     if "access" in raw:
-        acc_raw = raw["access"]
-        if not isinstance(acc_raw, dict):
-            raise ConfigError("[access] must be a table")
-        _reject_unknown_keys("access", acc_raw, {"nft_table", "proxy_base_port", "outputs"})
-        out_raw = acc_raw.get("outputs") or {}
-        if not isinstance(out_raw, dict):
-            raise ConfigError("[access.outputs] must be a table")
-        _reject_unknown_keys(
-            "access.outputs",
-            out_raw,
+        acc_raw = _require_table(raw, "access", {"nft_table", "proxy_base_port", "outputs"})
+        out_raw = _require_table(
+            acc_raw,
+            "outputs",
             {"vm_ip", "haproxy_ip", "ports", "hostnames", "ca_certificate"},
+            section="access.outputs",
         )
-        default_table = f"{project.replace('-', '_')}_local_access"
         access = AccessConfig(
-            nft_table=_require_str("access", acc_raw, "nft_table", default_table),
+            nft_table=_require_str("access", acc_raw, "nft_table", _default_nft_table(project)),
             proxy_base_port=_require_int("access", acc_raw, "proxy_base_port", 8080),
             outputs=AccessOutputsConfig(
                 vm_ip=_require_str("access.outputs", out_raw, "vm_ip", "vm_ip"),
@@ -434,7 +451,7 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
             ),
         )
 
-    artifacts_raw = raw.get("artifacts") or []
+    artifacts_raw = raw.get("artifacts", [])
     if not isinstance(artifacts_raw, list):
         raise ConfigError("[[artifacts]] must be a list of tables")
     artifacts: list[ArtifactConfig] = []
@@ -454,10 +471,7 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
             )
         )
 
-    hooks_raw = raw.get("hooks") or {}
-    if not isinstance(hooks_raw, dict):
-        raise ConfigError("[hooks] must be a table")
-    _reject_unknown_keys("hooks", hooks_raw, {"post_status"})
+    hooks_raw = _require_table(raw, "hooks", {"post_status"})
     hooks = HooksConfig(post_status=_optional_str("hooks", hooks_raw, "post_status"))
 
     return LocalJujuConfig(

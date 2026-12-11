@@ -92,6 +92,13 @@ addons = ["registry"]
             "controller_memory_limit",
         ),
         ('project = "demo"\n[metallb]\nsha256 = "bad"', "sha256"),
+        ('project = "demo"\n[metallb]\nversion = "v0.14.8"', "sha256 is required"),
+        ('project = "demo"\njuju = false', r"\[juju\] must be a table"),
+        ('project = "demo"\nartifacts = false', r"\[\[artifacts\]\] must be a list"),
+        (
+            'project = "demo"\n[[artifacts]]\nname = "a"\nrock = "a.rock"\nimage = "BadImage"',
+            "image",
+        ),
     ],
 )
 def test_invalid_config_fails_closed(tmp_path: Path, content: str, message: str) -> None:
@@ -100,3 +107,21 @@ def test_invalid_config_fails_closed(tmp_path: Path, content: str, message: str)
     path.write_text(content, encoding="utf-8")
     with pytest.raises(ConfigError, match=message):
         load_config(path)
+
+
+def test_leading_digit_project_oci_image_and_empty_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leading-digit projects get a valid nft table, OCI paths work, and empty env keeps TOML."""
+    path = tmp_path / "local-juju.toml"
+    path.write_text(
+        'project = "123app"\n'
+        '[resources]\ncontroller_constraints = "mem=1024M"\n'
+        '[[artifacts]]\nname = "web"\nrock = "web.rock"\nimage = "myorg/web.v2"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WORKSHOP_LOCAL_JUJU_CONTROLLER_CONSTRAINTS", "")
+    config = load_config(path)
+    assert config.resolved_access.nft_table == "p_123app_local_access"
+    assert config.resources.controller_constraints == "mem=1024M"
+    assert config.artifacts[0].image_name == "myorg/web.v2"
