@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,14 +61,23 @@ def run_cmd(
     return result
 
 
+def sha256_file(path: Path) -> str:
+    """Return the hex SHA256 digest of a file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def atomic_write(path: Path, content: str) -> None:
     """Atomically write a private text file in its parent directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.chmod(tmp_path, 0o600)
             handle.write(content)
         os.replace(tmp_path, path)
     except BaseException:
@@ -165,7 +175,7 @@ def check_controller(config: LocalJujuConfig, *, claim: bool = False) -> str:
             raise LocalJujuError(
                 "This controller has not been claimed yet; run plan or deploy first."
             )
-        tf_state = config.terraform_dir / "terraform.tfstate"
+        tf_state = config.terraform_state_path
         leftover = [
             path
             for path in (tf_state, tf_state.with_name("terraform.tfstate.backup"))

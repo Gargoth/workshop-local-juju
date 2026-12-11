@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import glob
-import hashlib
 import json
 import os
 import platform
@@ -22,6 +21,7 @@ from workshop_local_juju.state import (
     check_environment,
     require_bootstrapped,
     run_cmd,
+    sha256_file,
 )
 
 
@@ -39,14 +39,14 @@ def _resolve_single_path(
     root: Path, pattern: str, kind: str, name: str, *, select: str = "single"
 ) -> Path:
     if any(ch in pattern for ch in "*?["):
-        matches = sorted(Path(p) for p in glob.glob(str(root / pattern)))
+        matches = sorted(root / p for p in glob.glob(pattern, root_dir=root, recursive=True))
         files = [path for path in matches if path.is_file()]
         if not files:
             raise LocalJujuError(f"No {kind} file matched '{pattern}' for artifact '{name}'.")
         if len(files) > 1:
             if select == "latest":
                 return max(files, key=lambda path: path.stat().st_mtime_ns)
-            listing = ", ".join(str(path.relative_to(root)) for path in files)
+            listing = ", ".join(os.path.relpath(path, root) for path in files)
             raise LocalJujuError(
                 f"Multiple {kind} files matched '{pattern}' for artifact '{name}': {listing}"
             )
@@ -55,14 +55,6 @@ def _resolve_single_path(
     if not candidate.is_file():
         raise LocalJujuError(f"Missing {kind} file '{pattern}' for artifact '{name}'.")
     return candidate
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def resolve_artifacts(config: LocalJujuConfig) -> list[ResolvedArtifact]:
@@ -83,7 +75,7 @@ def _resolve_one(config: LocalJujuConfig, artifact: ArtifactConfig) -> ResolvedA
             config.root, artifact.rock, "rock", artifact.name, select=artifact.select
         )
         image_ref = (
-            f"{config.registry.address}/{artifact.image_name}:sha256-{_sha256_file(rock_path)}"
+            f"{config.registry.address}/{artifact.image_name}:sha256-{sha256_file(rock_path)}"
         )
 
     if artifact.charm is not None:
@@ -137,6 +129,7 @@ def _prepare(config: LocalJujuConfig) -> list[ResolvedArtifact]:
 
 
 def _publish_rock(rock_path: Path, image_ref: str) -> None:
+    """Push rock_path to image_ref only when the registry digest differs, then re-verify."""
     local_digest = run_cmd(
         ["skopeo", "inspect", "--format", "{{.Digest}}", f"oci-archive:{rock_path}"]
     ).stdout.strip()

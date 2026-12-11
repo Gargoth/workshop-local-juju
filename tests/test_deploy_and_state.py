@@ -126,6 +126,49 @@ def test_controller_rejects_uuid_mismatch(controller: LocalJujuConfig, filename:
         check_controller(controller, claim=True)
 
 
+def test_rock_glob_handles_recursive_bracket_root_and_parent_matches(tmp_path: Path) -> None:
+    """Globs recurse with **, survive brackets in root, and format .. multi-matches cleanly."""
+    root = tmp_path / "repo[1]"
+    nested = root / "a" / "b"
+    nested.mkdir(parents=True)
+    rock = nested / "app.rock"
+    rock.write_bytes(b"rock")
+    config = LocalJujuConfig(
+        project="demo",
+        root=root,
+        artifacts=(ArtifactConfig(name="app", rock="**/*.rock"),),
+    )
+    assert resolve_artifacts(config)[0].rock_path == rock
+
+    (tmp_path / "one.rock").write_bytes(b"1")
+    (tmp_path / "two.rock").write_bytes(b"2")
+    parent_cfg = LocalJujuConfig(
+        project="demo",
+        root=root,
+        artifacts=(ArtifactConfig(name="app", rock="../*.rock"),),
+    )
+    with pytest.raises(LocalJujuError, match="Multiple rock"):
+        resolve_artifacts(parent_cfg)
+
+
+def test_fresh_controller_rejects_non_default_workspace_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leftover state under terraform.tfstate.d/<workspace> blocks claiming a new controller."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = LocalJujuConfig(
+        project="demo", root=tmp_path, terraform=TerraformConfig(workspace="staging")
+    )
+    config.state_dir.mkdir(parents=True)
+    (config.state_dir / "controller").write_text("uuid-1\n", encoding="utf-8")
+    (config.state_dir / "terraform-owner").write_text("unclaimed\n", encoding="utf-8")
+    monkeypatch.setattr("workshop_local_juju.state.live_controller_uuid", lambda _: "uuid-1")
+    config.terraform_state_path.parent.mkdir(parents=True)
+    config.terraform_state_path.touch()
+    with pytest.raises(LocalJujuError, match="leftover Terraform state"):
+        check_controller(config, claim=True)
+
+
 def test_state_lock_is_nonblocking_and_releasable(tmp_path: Path) -> None:
     """Only one action can hold the state lock, and release permits another."""
     first = StateLock(tmp_path / "lock", busy_message="busy")
