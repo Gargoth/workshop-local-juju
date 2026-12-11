@@ -154,6 +154,7 @@ async def _proxy_connection(
     proxy_origin: str,
     ssl_ctx: ssl.SSLContext,
 ) -> None:
+    """Forward one HTTP/1.1 connection to HAProxy over TLS, rewriting Host/Location headers."""
     upstream_writer: asyncio.StreamWriter | None = None
     sent_headers = False
     try:
@@ -259,20 +260,26 @@ async def serve_proxy(
         await asyncio.gather(*(server.wait_closed() for server in servers), return_exceptions=True)
 
 
-def _tf_output(config: LocalJujuConfig, name: str) -> object:
-    raw = run_cmd(
-        ["terraform", f"-chdir={config.terraform_dir}", "output", "-json", name],
-        cwd=config.root,
-    ).stdout
-    return json.loads(raw)
-
-
 def _load_validated_outputs(
     config: LocalJujuConfig,
 ) -> tuple[ipaddress.IPv4Address, ipaddress.IPv4Address, list[int], list[str], str]:
+    raw = run_cmd(
+        ["terraform", f"-chdir={config.terraform_dir}", "output", "-json"],
+        cwd=config.root,
+    ).stdout
+    all_outputs = json.loads(raw)
+    if not isinstance(all_outputs, dict):
+        raise LocalJujuError("Unexpected Terraform output JSON.")
+
+    def _get(name: str) -> object:
+        entry = all_outputs.get(name)
+        if not isinstance(entry, dict) or "value" not in entry:
+            raise LocalJujuError(f"Missing Terraform output '{name}'.")
+        return entry["value"]
+
     outputs = config.resolved_access.outputs
-    vm_value = _tf_output(config, outputs.vm_ip)
-    haproxy_value = _tf_output(config, outputs.haproxy_ip)
+    vm_value = _get(outputs.vm_ip)
+    haproxy_value = _get(outputs.haproxy_ip)
     if not vm_value or not haproxy_value:
         raise LocalJujuError(
             f"Terraform {outputs.vm_ip} or {outputs.haproxy_ip} is empty; "
@@ -280,9 +287,9 @@ def _load_validated_outputs(
         )
     vm_ip = validate_address(vm_value)
     haproxy_ip = validate_address(haproxy_value)
-    ports = validate_ports(_tf_output(config, outputs.ports))
-    hostnames = validate_hostnames(_tf_output(config, outputs.hostnames))
-    certificate = _tf_output(config, outputs.ca_certificate)
+    ports = validate_ports(_get(outputs.ports))
+    hostnames = validate_hostnames(_get(outputs.hostnames))
+    certificate = _get(outputs.ca_certificate)
     try:
         if not isinstance(certificate, str) or not ssl.PEM_cert_to_DER_cert(certificate):
             raise ValueError("missing certificate")
@@ -304,7 +311,7 @@ def run_access(config: LocalJujuConfig, *, proxy: bool = False) -> None:
     lock.acquire()
     try:
         check_controller(config, claim=False)
-        if not (config.terraform_dir / "terraform.tfstate").is_file():
+        if not config.terraform_state_path.is_file():
             raise LocalJujuError(
                 "Missing Terraform state; run 'workshop run juju -- deploy' first."
             )
@@ -380,7 +387,7 @@ def run_access(config: LocalJujuConfig, *, proxy: bool = False) -> None:
             "  workshop run juju -- access --proxy\n"
             "From the host, retrieve the CA without changing host trust settings:\n"
             f"  workshop exec -I juju -- terraform -chdir={config.terraform.dir} "
-            "output -raw ca_certificate > local-ingress-ca.pem"
+            f"output -raw {access_cfg.outputs.ca_certificate} > local-ingress-ca.pem"
         )
         if 443 in ports:
             print("Then access an ingress hostname, preserving TLS SNI and the Host header:")

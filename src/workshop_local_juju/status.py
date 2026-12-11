@@ -6,7 +6,7 @@ import os
 import subprocess
 
 from workshop_local_juju.config import LocalJujuConfig
-from workshop_local_juju.state import check_controller, check_environment, run_cmd
+from workshop_local_juju.state import LocalJujuError, check_controller, check_environment, run_cmd
 
 
 def run_status(config: LocalJujuConfig) -> None:
@@ -24,10 +24,12 @@ def run_status(config: LocalJujuConfig) -> None:
             "WORKSHOP_LOCAL_JUJU_CONTROLLER": controller,
             "WORKSHOP_LOCAL_JUJU_PROJECT": config.project,
         }
-        subprocess.run(
+        result = subprocess.run(
             config.hooks.post_status,
             shell=True,
             cwd=config.root,
             env=hook_env,
             check=False,
         )
+        if result.returncode != 0:
+            raise LocalJujuError(f"hooks.post_status failed (exit {result.returncode})")

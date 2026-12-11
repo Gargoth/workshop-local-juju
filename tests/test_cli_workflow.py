@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -33,7 +34,7 @@ elif cmd[0] == "terraform":
         outputs = {"vm_ip": "10.0.0.2", "haproxy_ip": "10.0.0.3", "ports": "80,443",
                    "hostnames": ["app.example.com"],
                    "ca_certificate": "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----"}
-        out = json.dumps(outputs[cmd[-1]])
+        out = json.dumps({k: {"value": v} for k, v in outputs.items()})
     elif cmd[2] == "plan":
         for arg in cmd:
             if arg.startswith("-out="):
@@ -102,6 +103,7 @@ class Workflow:
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
         monkeypatch.setenv("FAKE_STATE", str(self.state))
+        monkeypatch.setattr(platform, "machine", lambda: "x86_64")
         for key in os.environ:
             if key.startswith(("TF_", "JUJU_", "WORKSHOP_LOCAL_JUJU_")):
                 monkeypatch.delenv(key, raising=False)
@@ -182,6 +184,10 @@ def test_status_runs_models_and_post_status_hook(
     assert workflow.run("status") == 1
     assert "JUJU_CONTROLLER_ADDRESSES" in capsys.readouterr().err
     assert workflow.read()["calls"] == calls
+    monkeypatch.delenv("JUJU_CONTROLLER_ADDRESSES")
+    workflow.config.write_text('project = "demo"\n[hooks]\npost_status = "exit 7"\n')
+    assert workflow.run("status") == 1
+    assert "exit 7" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("table", [None, "demo local juju access", "foreign owner"])
@@ -193,15 +199,14 @@ def test_access_applies_owned_nftables_and_refuses_unowned(
     (workflow.root / "terraform.tfstate").write_text("{}")
     workflow.update(table=table)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    if Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() != "1":
-        original_read_text = Path.read_text
+    original_read_text = Path.read_text
 
-        def read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
-            if str(path) == "/proc/sys/net/ipv4/ip_forward":
-                return "1"
-            return original_read_text(path, encoding=encoding, errors=errors)
+    def read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if str(path) == "/proc/sys/net/ipv4/ip_forward":
+            return "1"
+        return original_read_text(path, encoding=encoding, errors=errors)
 
-        monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "read_text", read_text)
     assert workflow.run("access") == (1 if table == "foreign owner" else 0)
     state = workflow.read()
     if table == "foreign owner":
