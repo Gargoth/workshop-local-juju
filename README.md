@@ -32,8 +32,13 @@ charm_resources_var = "charm_resources"
 [registry]
 address = "localhost:32000"
 
+[metallb]
+version = "v0.14.9"
+# url = "https://..."                   # optional override (requires sha256)
+# sha256 = "<64-char hex digest>"       # required if version or url is changed
+
 [resources]
-min_memory_mb = 6144
+min_memory_mb = 4096
 controller_constraints = "mem=1024M"
 controller_memory_limit = "2GiB"
 wait_timeout_seconds = 600
@@ -55,9 +60,10 @@ post_status = "python3 scripts/check_stack.py"
 
 [[artifacts]]
 name = "web"
-rock = "build/my-web_*_amd64.rock"      # exact path or single-match glob
+rock = "build/my-web_*_amd64.rock"      # exact path or glob
 charm = "build/my-web_amd64.charm"
 image = "my-web"                        # optional, defaults to name
+select = "single"                       # "single" (default) or "latest" (newest mtime)
 ```
 
 ## Resource limits & low-memory machines
