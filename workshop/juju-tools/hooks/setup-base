@@ -36,4 +36,4 @@ usermod -aG lxd,microk8s workshop
 # Install workshop-local-juju from GitHub (override ref via WORKSHOP_LOCAL_JUJU_REF).
 WORKSHOP_LOCAL_JUJU_REF="${WORKSHOP_LOCAL_JUJU_REF:-main}"
 pip3 install --break-system-packages --no-deps \
-  "git+https://github.com/canonical/workshop-local-juju.git@${WORKSHOP_LOCAL_JUJU_REF}"
+  "git+https://github.com/Gargoth/workshop-local-juju.git@${WORKSHOP_LOCAL_JUJU_REF}"
