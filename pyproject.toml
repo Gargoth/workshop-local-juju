@@ -15,6 +15,7 @@ workshop-local-juju = "workshop_local_juju.cli:main"
 
 [dependency-groups]
 dev = [
+  "hypothesis>=6.120",
   "pytest>=8.3",
   "ruff>=0.9",
   "ty>=0.0.1a1",
