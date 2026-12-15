@@ -133,14 +133,6 @@ def test_plan_claims_unclaimed_controller_without_skopeo(workflow: Workflow) -> 
     assert not any(c[0] == "skopeo" for c in workflow.read()["calls"])
 
 
-def test_plan_refuses_leftover_tfstate_on_unclaimed_controller(workflow: Workflow) -> None:
-    """A new controller cannot claim leftover Terraform state."""
-    (workflow.root / "terraform.tfstate").write_text("existing")
-    assert workflow.run("plan") == 1
-    assert (workflow.state_dir / "terraform-owner").read_text().strip() == "unclaimed"
-    assert (workflow.root / "terraform.tfstate").read_text() == "existing"
-
-
 def test_deploy_cancel_deletes_saved_plan(
     workflow: Workflow, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -6,7 +6,18 @@ import pytest
 
 from workshop_local_juju.config import ArtifactConfig, LocalJujuConfig, TerraformConfig
 from workshop_local_juju.deploy import resolve_artifacts
-from workshop_local_juju.state import LocalJujuError, StateLock, check_controller, check_environment
+from workshop_local_juju.state import (
+    LocalJujuError,
+    StateLock,
+    check_controller,
+    check_environment,
+    parse_json,
+)
+
+
+def test_parse_json_rejects_malformed_output() -> None:
+    with pytest.raises(LocalJujuError, match="test"):
+        parse_json("{not-json", context="test")
 
 
 def test_resolve_artifacts_relative_to_custom_terraform_dir(tmp_path: Path) -> None:

@@ -102,6 +102,13 @@ def test_rewrite_http_headers() -> None:
         )
 
 
+def test_rewrite_preserves_malformed_location() -> None:
+    raw = b"HTTP/1.1 302 Found\r\nLocation: http://[bad/path"
+    assert b"Location: http://[bad/path\r\n" in rewrite_response_headers(
+        raw, "app.test", "http://127.0.0.1:8080"
+    )
+
+
 @pytest.mark.skipif(
     shutil.which("openssl") is None, reason="openssl is required to generate test certificates"
 )

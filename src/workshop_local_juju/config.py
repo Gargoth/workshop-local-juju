@@ -277,6 +277,8 @@ class SyncTargetConfig:
                 f"Sync target '{self.name}' source must be a relative path without '..'"
             )
 
+        if self.remote_dir.startswith("//"):
+            raise ConfigError(f"Sync target '{self.name}' remote_dir must start with a single '/'")
         raw_remote = PurePosixPath(self.remote_dir)
         if not raw_remote.is_absolute() or ".." in raw_remote.parts:
             raise ConfigError(
