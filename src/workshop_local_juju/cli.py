@@ -14,6 +14,7 @@ from workshop_local_juju.deploy import run_deploy, run_plan
 from workshop_local_juju.stage_charm import stage_and_deploy_charm
 from workshop_local_juju.state import LocalJujuError
 from workshop_local_juju.status import run_status
+from workshop_local_juju.sync import run_sync
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -66,6 +67,18 @@ def _build_parser() -> argparse.ArgumentParser:
     stage.add_argument("--units", type=int, default=None)
     stage.add_argument("--prefix", default="local-juju")
 
+    sync_cmd = sub.add_parser(
+        "sync",
+        parents=[common],
+        help="Sync local source code into a running K8s workload container and restart Pebble.",
+    )
+    sync_cmd.add_argument("target", help="Target name from [[sync]] in local-juju.toml.")
+    sync_cmd.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="Copy files without restarting the configured Pebble service.",
+    )
+
     return parser
 
 
@@ -100,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
             run_status(config)
         elif args.command == "access":
             run_access(config, proxy=args.proxy)
+        elif args.command == "sync":
+            run_sync(config, args.target, restart=not args.no_restart)
     except (ConfigError, LocalJujuError, OSError) as error:
         print(f"{args.command}: {error}", file=sys.stderr)
         return 1

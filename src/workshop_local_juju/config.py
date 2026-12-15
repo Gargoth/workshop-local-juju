@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import tomllib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 DEFAULT_CONFIG_FILE = "local-juju.toml"
 DEFAULT_METALLB_VERSION = "v0.14.9"
@@ -249,6 +250,51 @@ class ArtifactConfig:
 
 
 @dataclass(frozen=True)
+class SyncTargetConfig:
+    """One local source directory synced into a running K8s workload container."""
+
+    name: str
+    model: str
+    container: str
+    source: str
+    remote_dir: str
+    app: str | None = None
+    service: str | None = None
+
+    def __post_init__(self) -> None:
+        for attr in ("name", "model", "container", "app", "service"):
+            value = getattr(self, attr)
+            if value is not None and not _IDENT_RE.fullmatch(value):
+                raise ConfigError(
+                    f"Sync target '{self.name}' has invalid {attr}: {value!r}"
+                    if attr != "name"
+                    else f"Invalid sync target name: {value!r}"
+                )
+
+        source_path = Path(self.source)
+        if not self.source or source_path.is_absolute() or ".." in source_path.parts:
+            raise ConfigError(
+                f"Sync target '{self.name}' source must be a relative path without '..'"
+            )
+
+        raw_remote = PurePosixPath(self.remote_dir)
+        if not raw_remote.is_absolute() or ".." in raw_remote.parts:
+            raise ConfigError(
+                f"Sync target '{self.name}' remote_dir must be an absolute path without '..'"
+            )
+        normalized_remote = posixpath.normpath(self.remote_dir)
+        if len(PurePosixPath(normalized_remote).parts) < 3:
+            raise ConfigError(
+                f"Sync target '{self.name}' remote_dir must be at least two levels below '/'"
+            )
+        object.__setattr__(self, "remote_dir", normalized_remote)
+
+    @property
+    def app_name(self) -> str:
+        return self.app or self.name
+
+
+@dataclass(frozen=True)
 class HooksConfig:
     """Optional project-owned shell hooks."""
 
@@ -268,6 +314,7 @@ class LocalJujuConfig:
     resources: ResourceConfig = field(default_factory=ResourceConfig)
     access: AccessConfig | None = None
     artifacts: tuple[ArtifactConfig, ...] = ()
+    sync: tuple[SyncTargetConfig, ...] = ()
     hooks: HooksConfig = field(default_factory=HooksConfig)
 
     def __post_init__(self) -> None:
@@ -278,6 +325,9 @@ class LocalJujuConfig:
         names = [artifact.name for artifact in self.artifacts]
         if len(names) != len(set(names)):
             raise ConfigError("Duplicate artifact names in [[artifacts]]")
+        sync_names = [target.name for target in self.sync]
+        if len(sync_names) != len(set(sync_names)):
+            raise ConfigError("Duplicate sync target names in [[sync]]")
 
     @property
     def state_dir(self) -> Path:
@@ -352,6 +402,7 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
             "resources",
             "access",
             "artifacts",
+            "sync",
             "hooks",
         },
     )
@@ -471,6 +522,30 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
             )
         )
 
+    sync_raw = raw.get("sync", [])
+    if not isinstance(sync_raw, list):
+        raise ConfigError("[[sync]] must be a list of tables")
+    sync_targets: list[SyncTargetConfig] = []
+    for index, item in enumerate(sync_raw):
+        if not isinstance(item, dict):
+            raise ConfigError(f"sync[{index}] must be a table")
+        _reject_unknown_keys(
+            f"sync[{index}]",
+            item,
+            {"name", "model", "app", "container", "source", "remote_dir", "service"},
+        )
+        sync_targets.append(
+            SyncTargetConfig(
+                name=_require_str(f"sync[{index}]", item, "name"),
+                model=_require_str(f"sync[{index}]", item, "model"),
+                app=_optional_str(f"sync[{index}]", item, "app"),
+                container=_require_str(f"sync[{index}]", item, "container"),
+                source=_require_str(f"sync[{index}]", item, "source"),
+                remote_dir=_require_str(f"sync[{index}]", item, "remote_dir"),
+                service=_optional_str(f"sync[{index}]", item, "service"),
+            )
+        )
+
     hooks_raw = _require_table(raw, "hooks", {"post_status"})
     hooks = HooksConfig(post_status=_optional_str("hooks", hooks_raw, "post_status"))
 
@@ -484,5 +559,6 @@ def load_config(config_path: Path | None = None) -> LocalJujuConfig:
         resources=resources,
         access=access,
         artifacts=tuple(artifacts),
+        sync=tuple(sync_targets),
         hooks=hooks,
     )

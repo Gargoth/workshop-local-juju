@@ -10,6 +10,7 @@ Unopinionated, stdlib-only Python 3.12 CLI and Workshop SDK for bootstrapping an
 - **`status`**: prints `juju models`, configured model statuses, and runs an optional project-owned `hooks.post_status` command.
 - **`access` / `access --proxy`**: configures owned, non-persistent `nftables` forwarding for `curl --resolve`, or releases the lock and serves a local HTTP→HTTPS SNI/CA-verified browser proxy without modifying host DNS or CA trust.
 - **`stage-charm`**: stages a local `.charm` under `$HOME` (for Juju's confined snap), runs `juju deploy` or `juju refresh`, and cleans up while preserving exit codes.
+- **`sync`**: manually pushes a local source directory into a running K8s workload container (streaming via `microk8s kubectl exec` to avoid `juju` snap confinement and `sh`-less bare rocks) and restarts its Pebble service without rebuilding rocks.
 
 ## Configuration (`local-juju.toml`)
 
@@ -64,6 +65,15 @@ rock = "build/my-web_*_amd64.rock"      # exact path or glob
 charm = "build/my-web_amd64.charm"
 image = "my-web"                        # optional, defaults to name
 select = "single"                       # "single" (default) or "latest" (newest mtime)
+
+[[sync]]
+name = "web"                            # target name passed to `workshop-local-juju sync <name>`
+model = "app"
+app = "web"                             # optional, defaults to name
+container = "app"
+source = "services/web/my_web"          # relative to repo root
+remote_dir = "/app/my_web"              # absolute path (>=2 levels below '/')
+service = "fastapi"                     # optional Pebble service to restart after sync
 ```
 
 ## Resource limits & low-memory machines
@@ -104,4 +114,7 @@ actions:
   access: |
     cd /project
     workshop-local-juju access "$@"
+  sync: |
+    cd /project
+    workshop-local-juju sync "$@"
 ```
