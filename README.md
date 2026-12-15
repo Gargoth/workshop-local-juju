@@ -68,9 +68,9 @@ select = "single"                       # "single" (default) or "latest" (newest
 
 [[sync]]
 name = "web"                            # target name passed to `workshop-local-juju sync <name>`
-model = "app"
+model = "app"                           # Juju model (and K8s namespace) where the app runs
 app = "web"                             # optional, defaults to name
-container = "app"
+container = "app"                       # workload container name inside the pod
 source = "services/web/my_web"          # relative to repo root
 remote_dir = "/app/my_web"              # absolute path (>=2 levels below '/')
 service = "fastapi"                     # optional Pebble service to restart after sync

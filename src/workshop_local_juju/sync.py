@@ -10,6 +10,7 @@ Streams an in-memory tar archive over ``microk8s kubectl exec -i`` stdin to the 
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
@@ -30,32 +31,11 @@ from workshop_local_juju.state import (
 _EXCLUDED_DIRS = frozenset({".git", ".venv", "__pycache__"})
 _EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
-# Clear contents of remote_dir in-place rather than replacing the directory itself so Kubernetes
-# volume mountpoints stay intact and existing non-root Pebble service ownership is preserved.
-_EXTRACT_SCRIPT = """
-import os, shutil, sys, tarfile
-dest = sys.argv[1]
-uid = gid = 0
-if os.path.exists(dest):
-    st = os.stat(dest)
-    uid, gid = st.st_uid, st.st_gid
-    for entry in os.scandir(dest):
-        if entry.is_dir(follow_symlinks=False):
-            shutil.rmtree(entry.path)
-        else:
-            os.unlink(entry.path)
-else:
-    os.makedirs(dest, mode=0o755, exist_ok=True)
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-    archive.extractall(dest, filter="data")
-if uid or gid:
-    for root, dirs, files in os.walk(dest):
-        for name in (*dirs, *files):
-            try:
-                os.lchown(os.path.join(root, name), uid, gid)
-            except PermissionError:
-                pass
-""".strip()
+
+@functools.cache
+def _load_extract_script() -> str:
+    """Load the stdlib-only container extraction script from the package directory."""
+    return Path(__file__).with_name("_extract_sync.py").read_text(encoding="utf-8")
 
 
 def parse_app_units(raw_json: str, app_name: str) -> list[str]:
@@ -78,8 +58,8 @@ def parse_app_units(raw_json: str, app_name: str) -> list[str]:
 
 def unit_to_pod(unit: str) -> str:
     """Convert a Juju K8s unit name (``app/0``) to its StatefulSet pod name (``app-0``)."""
-    app, sep, number = unit.rpartition("/")
-    if not sep or not app or not number.isdigit():
+    app, sep, number = unit.partition("/")
+    if not sep or not app or not (number.isascii() and number.isdigit()):
         raise LocalJujuError(f"Unexpected Juju unit name: {unit!r}")
     return f"{app}-{number}"
 
@@ -93,47 +73,62 @@ def build_sync_tar(source_dir: Path) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+            # Prune excluded directories in-place so large .git/.venv trees are never walked.
             dirnames[:] = sorted(name for name in dirnames if name not in _EXCLUDED_DIRS)
             current_path = Path(current_root)
             rel_dir = current_path.relative_to(root)
 
             for dirname in dirnames:
-                dir_path = current_path / dirname
-                rel_path = (rel_dir / dirname).as_posix()
-                if dir_path.is_symlink():
-                    _add_validated_symlink(archive, dir_path, rel_path, root)
-                    continue
-                info = tarfile.TarInfo(name=rel_path)
-                info.type = tarfile.DIRTYPE
-                info.mode = 0o755
-                archive.addfile(info)
+                _add_dir_entry(
+                    archive, current_path / dirname, (rel_dir / dirname).as_posix(), root
+                )
 
             for filename in sorted(filenames):
                 if filename == ".git" or filename.endswith(_EXCLUDED_SUFFIXES):
                     continue
-                file_path = current_path / filename
-                rel_path = (rel_dir / filename).as_posix()
-                if file_path.is_symlink():
-                    _add_validated_symlink(archive, file_path, rel_path, root)
-                    continue
-                file_stat = file_path.lstat()
-                if not stat.S_ISREG(file_stat.st_mode):
-                    raise LocalJujuError(
-                        f"Unsupported non-regular file in sync source: {file_path}"
-                    )
-                info = tarfile.TarInfo(name=rel_path)
-                info.size = file_stat.st_size
-                info.mtime = int(file_stat.st_mtime)
-                info.mode = 0o755 if (file_stat.st_mode & stat.S_IXUSR) else 0o644
-                with file_path.open("rb") as handle:
-                    archive.addfile(info, handle)
+                _add_file_entry(
+                    archive, current_path / filename, (rel_dir / filename).as_posix(), root
+                )
 
     return buffer.getvalue()
+
+
+def _add_dir_entry(archive: tarfile.TarFile, dir_path: Path, rel_path: str, root: Path) -> None:
+    """Add a directory (or validated directory symlink) to the sync tar archive."""
+    if dir_path.is_symlink():
+        _add_validated_symlink(archive, dir_path, rel_path, root)
+        return
+    info = tarfile.TarInfo(name=rel_path)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    archive.addfile(info)
+
+
+def _add_file_entry(archive: tarfile.TarFile, file_path: Path, rel_path: str, root: Path) -> None:
+    """Add a regular file (or validated symlink) with non-root-readable permissions."""
+    if file_path.is_symlink():
+        _add_validated_symlink(archive, file_path, rel_path, root)
+        return
+    file_stat = file_path.lstat()
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise LocalJujuError(f"Unsupported non-regular file in sync source: {file_path}")
+    info = tarfile.TarInfo(name=rel_path)
+    info.size = file_stat.st_size
+    info.mtime = int(file_stat.st_mtime)
+    # Normalize modes so host umask (0o077 in cli.py) never makes files unreadable to _daemon_.
+    info.mode = 0o755 if (file_stat.st_mode & stat.S_IXUSR) else 0o644
+    with file_path.open("rb") as handle:
+        archive.addfile(info, handle)
 
 
 def _add_validated_symlink(
     archive: tarfile.TarFile, link_path: Path, rel_path: str, root: Path
 ) -> None:
+    """Validate a symlink stays within root and add it to the archive.
+
+    Rejects absolute links, lexical ``..`` escapes, and loops up front so container extraction with
+    ``filter="data"`` cannot fail after clearing ``remote_dir``.
+    """
     linkname = os.readlink(link_path)
     if os.path.isabs(linkname):
         raise LocalJujuError(f"Symlink must be relative within sync source: {link_path}")
@@ -153,6 +148,7 @@ def _add_validated_symlink(
 
 
 def _select_target(config: LocalJujuConfig, target_name: str) -> SyncTargetConfig:
+    """Look up a named [[sync]] target in config or raise LocalJujuError with available names."""
     for target in config.sync:
         if target.name == target_name:
             return target
@@ -162,9 +158,14 @@ def _select_target(config: LocalJujuConfig, target_name: str) -> SyncTargetConfi
     raise LocalJujuError(f"Unknown sync target {target_name!r}; available: {available}")
 
 
-def _extract_in_container(
+def _replace_remote_dir_from_tar(
     *, model: str, pod: str, container: str, remote_dir: str, tar_bytes: bytes
 ) -> None:
+    """Stream tar_bytes into a workload container and replace remote_dir contents in-place.
+
+    Runs ``microk8s kubectl exec -i`` with stdin attached to the container's ``python3 -c``,
+    passing ``_extract_sync.py`` as code and ``remote_dir`` as ``sys.argv[1]``.
+    """
     cmd = [
         "microk8s",
         "kubectl",
@@ -178,7 +179,7 @@ def _extract_in_container(
         "--",
         "python3",
         "-c",
-        _EXTRACT_SCRIPT,
+        _load_extract_script(),
         remote_dir,
     ]
     try:
@@ -189,6 +190,26 @@ def _extract_in_container(
         detail = (result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip()
         suffix = f": {detail}" if detail else f" (exit {result.returncode})"
         raise LocalJujuError(f"Failed to sync files to {pod}{suffix}")
+
+
+def _restart_pebble_service(*, model: str, pod: str, container: str, service: str) -> None:
+    """Restart a Pebble service inside a workload container using Juju's injected Pebble binary."""
+    run_cmd(
+        [
+            "microk8s",
+            "kubectl",
+            "-n",
+            model,
+            "exec",
+            pod,
+            "-c",
+            container,
+            "--",
+            "/charm/bin/pebble",
+            "restart",
+            service,
+        ]
+    )
 
 
 def run_sync(config: LocalJujuConfig, target_name: str, *, restart: bool = True) -> None:
@@ -214,7 +235,7 @@ def run_sync(config: LocalJujuConfig, target_name: str, *, restart: bool = True)
         print(
             f"Syncing {target.source} -> {unit}:{target.remote_dir} (container {target.container})"
         )
-        _extract_in_container(
+        _replace_remote_dir_from_tar(
             model=target.model,
             pod=pod,
             container=target.container,
@@ -223,19 +244,9 @@ def run_sync(config: LocalJujuConfig, target_name: str, *, restart: bool = True)
         )
         if restart and target.service:
             print(f"Restarting Pebble service '{target.service}' on {unit}")
-            run_cmd(
-                [
-                    "microk8s",
-                    "kubectl",
-                    "-n",
-                    target.model,
-                    "exec",
-                    pod,
-                    "-c",
-                    target.container,
-                    "--",
-                    "/charm/bin/pebble",
-                    "restart",
-                    target.service,
-                ]
+            _restart_pebble_service(
+                model=target.model,
+                pod=pod,
+                container=target.container,
+                service=target.service,
             )

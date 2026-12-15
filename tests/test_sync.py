@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from workshop_local_juju.config import LocalJujuConfig, load_config
 from workshop_local_juju.state import LocalJujuError
 from workshop_local_juju.sync import (
-    _EXTRACT_SCRIPT,
+    _load_extract_script,
     build_sync_tar,
     parse_app_units,
     run_sync,
@@ -43,7 +44,7 @@ def test_unit_to_pod() -> None:
     assert unit_to_pod("app/0") == "app-0"
 
 
-@pytest.mark.parametrize("unit", ["app", "/0", "app/", "app/x"])
+@pytest.mark.parametrize("unit", ["app", "/0", "app/", "app/x", "a/b/0", "app/²"])
 def test_unit_to_pod_rejects_malformed_names(unit: str) -> None:
     with pytest.raises(LocalJujuError, match="Unexpected Juju unit name"):
         unit_to_pod(unit)
@@ -57,14 +58,23 @@ def test_build_sync_tar_filters_files_and_normalizes_modes(tmp_path: Path) -> No
     nested.mkdir()
     (nested / "module.py").write_text("code", encoding="utf-8")
     (nested / "module.pyc").write_text("cache", encoding="utf-8")
+    (nested / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
     (tmp_path / "run").write_text("run", encoding="utf-8")
     (tmp_path / "run").chmod(0o755)
     (tmp_path / "private").write_text("readable", encoding="utf-8")
     (tmp_path / "private").chmod(0o600)
     (tmp_path / "link").symlink_to("nested/module.py")
+    (tmp_path / "dirlink").symlink_to("nested", target_is_directory=True)
 
     with tarfile.open(fileobj=io.BytesIO(build_sync_tar(tmp_path))) as archive:
-        assert set(archive.getnames()) == {"nested", "nested/module.py", "link", "private", "run"}
+        assert set(archive.getnames()) == {
+            "nested",
+            "nested/module.py",
+            "link",
+            "dirlink",
+            "private",
+            "run",
+        }
         nested_file = archive.extractfile("nested/module.py")
         assert nested_file is not None
         assert nested_file.read() == b"code"
@@ -72,6 +82,8 @@ def test_build_sync_tar_filters_files_and_normalizes_modes(tmp_path: Path) -> No
         assert archive.getmember("private").mode == 0o644
         assert archive.getmember("link").issym()
         assert archive.getmember("link").linkname == "nested/module.py"
+        assert archive.getmember("dirlink").issym()
+        assert archive.getmember("dirlink").linkname == "nested"
 
 
 @pytest.mark.parametrize("target", ["../outside", "../source/nested.py", "/abs/path"])
@@ -83,6 +95,13 @@ def test_build_sync_tar_rejects_unsafe_symlinks(tmp_path: Path, target: str) -> 
     (source / "link").symlink_to(link_target)
     with pytest.raises(LocalJujuError, match="Symlink"):
         build_sync_tar(source)
+
+
+def test_build_sync_tar_rejects_symlink_loop(tmp_path: Path) -> None:
+    (tmp_path / "a").symlink_to("b")
+    (tmp_path / "b").symlink_to("a")
+    with pytest.raises(LocalJujuError, match="Symlink loop"):
+        build_sync_tar(tmp_path)
 
 
 def test_extract_script_replaces_contents_without_replacing_directory(tmp_path: Path) -> None:
@@ -97,7 +116,7 @@ def test_extract_script_replaces_contents_without_replacing_directory(tmp_path: 
     inode = dest.stat().st_ino
 
     result = subprocess.run(
-        [sys.executable, "-c", _EXTRACT_SCRIPT, str(dest)],
+        [sys.executable, "-c", _load_extract_script(), str(dest)],
         input=build_sync_tar(source),
         capture_output=True,
         check=False,
@@ -117,7 +136,7 @@ def test_extract_script_rejects_escaping_tar_member(tmp_path: Path) -> None:
         info.size = 3
         archive.addfile(info, io.BytesIO(b"bad"))
     result = subprocess.run(
-        [sys.executable, "-c", _EXTRACT_SCRIPT, str(tmp_path / "dest")],
+        [sys.executable, "-c", _load_extract_script(), str(tmp_path / "dest")],
         input=buffer.getvalue(),
         capture_output=True,
         check=False,
@@ -127,6 +146,9 @@ def test_extract_script_rejects_escaping_tar_member(tmp_path: Path) -> None:
 
 
 def make_sync_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalJujuConfig:
+    for key in list(os.environ):
+        if key.startswith(("TF_", "JUJU_")):
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("JUJU_CONTROLLER", "original")
@@ -185,18 +207,23 @@ def make_sync_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lo
 def test_sync_streams_to_each_unit_and_no_restart_skips_pebble(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Arrange
     config = make_sync_environment(tmp_path, monkeypatch)
     for pod in ("app-0", "app-1"):
         (tmp_path / pod).mkdir()
         (tmp_path / pod / "stale").write_text("old", encoding="utf-8")
 
+    # Act: sync with the default restart behavior.
     run_sync(config, "web")
+    # Assert
     for pod in ("app-0", "app-1"):
         assert (tmp_path / pod / "module.py").read_text(encoding="utf-8") == "new code"
         assert not (tmp_path / pod / "stale").exists()
     assert (tmp_path / "restarts").read_text(encoding="utf-8").splitlines() == ["app-0", "app-1"]
 
+    # Arrange
     (tmp_path / "src" / "module.py").write_text("updated", encoding="utf-8")
+    # Act: sync via the CLI without restarting.
     result = subprocess.run(
         [
             sys.executable,
@@ -212,10 +239,28 @@ def test_sync_streams_to_each_unit_and_no_restart_skips_pebble(
         text=True,
         check=False,
     )
+    # Assert
     assert result.returncode == 0, result.stderr
     for pod in ("app-0", "app-1"):
         assert (tmp_path / pod / "module.py").read_text(encoding="utf-8") == "updated"
     assert (tmp_path / "restarts").read_text(encoding="utf-8").splitlines() == ["app-0", "app-1"]
+
+
+def test_sync_rejects_unknown_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = make_sync_environment(tmp_path, monkeypatch)
+    with pytest.raises(LocalJujuError, match="Unknown sync target"):
+        run_sync(config, "missing")
+
+
+def test_sync_without_service_skips_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_sync_environment(tmp_path, monkeypatch)
+    config = replace(config, sync=(replace(config.sync[0], service=None),))
+    run_sync(config, "web")
+    for pod in ("app-0", "app-1"):
+        assert (tmp_path / pod / "module.py").read_text(encoding="utf-8") == "new code"
+    assert not (tmp_path / "restarts").exists()
 
 
 def test_sync_surfaces_microk8s_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
