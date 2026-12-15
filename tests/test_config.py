@@ -73,6 +73,68 @@ addons = ["registry"]
     ) == (2048, "cores=4", "50%", 90)
 
 
+def test_sync_configuration_defaults_and_normalization(tmp_path: Path) -> None:
+    path = tmp_path / "local-juju.toml"
+    path.write_text(
+        'project = "demo"\n'
+        '[[sync]]\nname = "web"\nmodel = "dev"\ncontainer = "app"\n'
+        'source = "src"\nremote_dir = "/app/pkg/"\n'
+        '[[sync]]\nname = "api"\nmodel = "dev"\ncontainer = "app"\n'
+        'source = "."\nremote_dir = "/app/api"\napp = "backend"\nservice = "server"\n',
+        encoding="utf-8",
+    )
+    web, api = load_config(path).sync
+    assert (web.app_name, web.service, web.remote_dir) == ("web", None, "/app/pkg")
+    assert (api.app_name, api.service) == ("backend", "server")
+
+
+@pytest.mark.parametrize(
+    ("sync", "message"),
+    [
+        (
+            '[[sync]]\nname = "web"\nmodel = "dev"\ncontainer = "app"\n'
+            'source = "src"\nremote_dir = "/app/pkg"\n'
+            '[[sync]]\nname = "web"\nmodel = "dev"\ncontainer = "app"\n'
+            'source = "src"\nremote_dir = "/app/pkg"',
+            "Duplicate sync target",
+        ),
+        (
+            'name = "web"\nmodel = "dev"\ncontainer = "app"\nsource = "src"\n'
+            'remote_dir = "/app/pkg"\ntypo = 1',
+            "Unknown keys",
+        ),
+        (
+            'name = "web"\nmodel = "dev"\nsource = "src"\nremote_dir = "/app/pkg"',
+            "Missing required key 'container'",
+        ),
+        *[
+            (
+                f'name = "web"\nmodel = "dev"\ncontainer = "app"\nsource = "{source}"\n'
+                'remote_dir = "/app/pkg"',
+                "source must be a relative path",
+            )
+            for source in ("/src", "src/../other")
+        ],
+        *[
+            (
+                f'name = "web"\nmodel = "dev"\ncontainer = "app"\nsource = "src"\n'
+                f'remote_dir = "{remote}"',
+                "remote_dir",
+            )
+            for remote in ("app/pkg", "/app/../pkg", "/", "/app")
+        ],
+    ],
+)
+def test_invalid_sync_config_fails_closed(tmp_path: Path, sync: str, message: str) -> None:
+    path = tmp_path / "local-juju.toml"
+    prefix = 'project = "demo"\n'
+    if not sync.startswith("[[sync]]"):
+        prefix += "[[sync]]\n"
+    path.write_text(prefix + sync, encoding="utf-8")
+    with pytest.raises(ConfigError, match=message):
+        load_config(path)
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [
