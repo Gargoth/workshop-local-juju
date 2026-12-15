@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import secrets
 import shlex
 
-from workshop_local_juju.state import LocalJujuError
+from workshop_local_juju.state import LocalJujuError, parse_json
 
 _POOL = ipaddress.IPv4Network("172.16.0.0/12")
 
@@ -17,18 +16,18 @@ def _conflicts(
 ) -> list[ipaddress.IPv4Network]:
     """Collect IPv4 guest routes, interface subnets, Calico pod pools, and k8s service CIDRs."""
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for route in json.loads(raw_routes):
+    for route in parse_json(raw_routes, context="guest route"):
         if route.get("dst", "default") == "default" or (bridge and route.get("dev") == "lxdbr0"):
             continue
         networks.append(ipaddress.ip_network(route["dst"], strict=False))
-    for interface in json.loads(raw_addresses):
+    for interface in parse_json(raw_addresses, context="guest interface"):
         if bridge and interface["ifname"] == "lxdbr0":
             continue
         networks.extend(
             ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}").network
             for info in interface.get("addr_info", [])
         )
-    pools = json.loads(raw_pools)["items"]
+    pools = parse_json(raw_pools, context="Calico IPPool")["items"]
     if not pools:
         raise LocalJujuError("Cannot verify the Calico pod address pools")
     networks.extend(ipaddress.ip_network(pool["spec"]["cidr"], strict=False) for pool in pools)
@@ -73,7 +72,7 @@ def verify_bridge(
 ) -> None:
     """Verify that lxdbr0 is owned by this project, unchanged, and non-overlapping."""
     owner_key = f"user.{project}-owner"
-    bridge = json.loads(raw_network)
+    bridge = parse_json(raw_network, context="LXD bridge")
     if (
         bridge.get("name") != "lxdbr0"
         or bridge.get("type") != "bridge"

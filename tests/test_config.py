@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from workshop_local_juju.config import ConfigError, load_config
+from workshop_local_juju.config import ConfigError, SyncTargetConfig, load_config
 
 
 def test_minimal_config_needs_no_project_layout(tmp_path: Path) -> None:
@@ -86,6 +86,13 @@ def test_sync_configuration_defaults_and_normalization(tmp_path: Path) -> None:
     web, api = load_config(path).sync
     assert (web.app_name, web.service, web.remote_dir) == ("web", None, "/app/pkg")
     assert (api.app_name, api.service) == ("backend", "server")
+
+
+def test_sync_target_rejects_double_slash_remote_dir() -> None:
+    with pytest.raises(ConfigError, match="remote_dir"):
+        SyncTargetConfig(
+            name="web", model="dev", container="app", source="src", remote_dir="//app/pkg"
+        )
 
 
 @pytest.mark.parametrize(

@@ -1,9 +1,16 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from workshop_local_juju.bootstrap import check_memory, parse_meminfo_mb, validate_kubeconfig_json
+from workshop_local_juju.bootstrap import (
+    _ensure_kubeconfig,
+    check_memory,
+    parse_meminfo_mb,
+    validate_kubeconfig_json,
+)
+from workshop_local_juju.config import LocalJujuConfig
 from workshop_local_juju.state import LocalJujuError
 
 
@@ -42,3 +49,26 @@ def test_kubeconfig_endpoint_validation(cluster: dict[str, str], valid: bool) ->
     else:
         with pytest.raises(LocalJujuError, match="non-loopback"):
             validate_kubeconfig_json(raw)
+
+
+def test_invalid_new_kubeconfig_is_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = LocalJujuConfig(project="demo", root=tmp_path)
+    invalid = json.dumps(
+        {
+            "clusters": [
+                {"cluster": {"server": "https://127.0.0.1", "certificate-authority-data": "Y2E="}}
+            ]
+        }
+    )
+
+    def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args == ["sudo", "microk8s", "config"]:
+            return subprocess.CompletedProcess(args, 0, stdout="kubeconfig")
+        assert config.kubeconfig.is_file()
+        return subprocess.CompletedProcess(args, 0, stdout=invalid)
+
+    monkeypatch.setattr("workshop_local_juju.bootstrap.run_cmd", run_cmd)
+    with pytest.raises(LocalJujuError, match="non-loopback"):
+        _ensure_kubeconfig(config)
+    assert not config.kubeconfig.exists()

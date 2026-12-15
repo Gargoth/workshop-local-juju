@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import http.client
 import ipaddress
 import json
-import os
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from workshop_local_juju.config import LocalJujuConfig, ResourceConfig
 from workshop_local_juju.network import select_bridge_subnet, verify_bridge
-from workshop_local_juju.state import LocalJujuError, StateLock, atomic_write, run_cmd, sha256_file
+from workshop_local_juju.state import (
+    LocalJujuError,
+    StateLock,
+    atomic_write,
+    parse_json,
+    run_cmd,
+    sha256_file,
+)
 
 _ADDON_WORKLOADS: dict[str, tuple[str, ...]] = {
     "dns": ("deployment/coredns", "-n", "kube-system"),
@@ -178,10 +186,17 @@ def _ensure_lxd_bridge(config: LocalJujuConfig, timeout_seconds: int) -> tuple[s
         ["sudo", "lxc", "network", "show", "lxdbr0"], capture_output=True, check=False
     )
     if show.returncode != 0:
-        storages = json.loads(run_cmd(["sudo", "lxc", "storage", "list", "--format=json"]).stdout)
-        networks = json.loads(run_cmd(["sudo", "lxc", "network", "list", "--format=json"]).stdout)
-        instances = json.loads(
-            run_cmd(["sudo", "lxc", "list", "--all-projects", "--format=json"]).stdout
+        storages = parse_json(
+            run_cmd(["sudo", "lxc", "storage", "list", "--format=json"]).stdout,
+            context="lxc storage list",
+        )
+        networks = parse_json(
+            run_cmd(["sudo", "lxc", "network", "list", "--format=json"]).stdout,
+            context="lxc network list",
+        )
+        instances = parse_json(
+            run_cmd(["sudo", "lxc", "list", "--all-projects", "--format=json"]).stdout,
+            context="lxc list",
         )
         if storages or any(net.get("managed") for net in networks) or instances:
             raise LocalJujuError(
@@ -296,20 +311,16 @@ def _ensure_metallb_manifest(config: LocalJujuConfig) -> Path:
     manifest = config.state_dir / f"metallb-{config.metallb.version}.yaml"
     expected_sha = config.metallb.sha256.lower()
     if not manifest.is_file():
-        with urllib.request.urlopen(config.metallb.url, timeout=30) as response:
-            data = response.read()
-        fd, tmp_name = tempfile.mkstemp(prefix="metallb-download.", dir=config.state_dir)
-        tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                os.chmod(tmp_path, 0o600)
-                handle.write(data)
-            if sha256_file(tmp_path) != expected_sha:
-                raise LocalJujuError("Downloaded MetalLB manifest checksum mismatch.")
-            os.replace(tmp_path, manifest)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            with urllib.request.urlopen(config.metallb.url, timeout=30) as response:
+                data = response.read()
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            raise LocalJujuError(
+                f"Failed to download MetalLB manifest from {config.metallb.url}: {error}"
+            ) from error
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            raise LocalJujuError("Downloaded MetalLB manifest checksum mismatch.")
+        atomic_write(manifest, data)
 
     if sha256_file(manifest) != expected_sha:
         raise LocalJujuError(
@@ -374,7 +385,10 @@ def _ensure_metallb(config: LocalJujuConfig, owner: str, vip_range: str, timeout
         ).strip()
         if raw:
             existing_owner = (
-                json.loads(raw).get("metadata", {}).get("annotations", {}).get("local-juju/owner")
+                parse_json(raw, context=f"MetalLB {resource}")
+                .get("metadata", {})
+                .get("annotations", {})
+                .get("local-juju/owner")
             )
             if existing_owner != owner:
                 raise LocalJujuError(
@@ -410,23 +424,7 @@ def _ensure_metallb(config: LocalJujuConfig, owner: str, vip_range: str, timeout
             ],
         }
     )
-    last_err = ""
-    for attempt in range(1, 31):
-        result = subprocess.run(
-            ["sudo", "microk8s", "kubectl", "apply", "-f", "-", "--request-timeout=10s"],
-            input=metallb_config,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            return
-        last_err = (result.stderr or result.stdout or "").strip()
-        if attempt < 30:
-            time.sleep(2)
-    raise LocalJujuError(
-        f"MetalLB IPAddressPool/L2Advertisement apply failed after 30 attempts: {last_err}"
-    )
+    _kubectl("apply", "-f", "-", input_text=metallb_config, retries=30)
 
 
 def validate_kubeconfig_json(kube_json: str) -> tuple[str, str, int, str]:
@@ -450,24 +448,30 @@ def validate_kubeconfig_json(kube_json: str) -> tuple[str, str, int, str]:
 
 def _ensure_kubeconfig(config: LocalJujuConfig) -> tuple[str, str, int, str]:
     kubeconfig = config.kubeconfig
-    if not kubeconfig.is_file():
+    created = not kubeconfig.is_file()
+    if created:
         atomic_write(kubeconfig, run_cmd(["sudo", "microk8s", "config"]).stdout)
-    kube_json = run_cmd(
-        [
-            "sudo",
-            "microk8s",
-            "kubectl",
-            "--kubeconfig",
-            str(kubeconfig),
-            "config",
-            "view",
-            "--raw",
-            "--minify",
-            "-o",
-            "json",
-        ]
-    ).stdout
-    endpoint, api_host, api_port, ca_data = validate_kubeconfig_json(kube_json)
+    try:
+        kube_json = run_cmd(
+            [
+                "sudo",
+                "microk8s",
+                "kubectl",
+                "--kubeconfig",
+                str(kubeconfig),
+                "config",
+                "view",
+                "--raw",
+                "--minify",
+                "-o",
+                "json",
+            ]
+        ).stdout
+        endpoint, api_host, api_port, ca_data = validate_kubeconfig_json(kube_json)
+    except BaseException:
+        if created:
+            kubeconfig.unlink(missing_ok=True)
+        raise
     _kubectl("--kubeconfig", str(kubeconfig), "get", "nodes")
     return endpoint, api_host, api_port, ca_data
 
@@ -475,8 +479,9 @@ def _ensure_kubeconfig(config: LocalJujuConfig) -> tuple[str, str, int, str]:
 def _apply_controller_memory_limit(controller: str, limit: str) -> None:
     if not limit:
         return
-    status = json.loads(
-        run_cmd(["juju", "status", "-m", f"{controller}:controller", "--format=json"]).stdout
+    status = parse_json(
+        run_cmd(["juju", "status", "-m", f"{controller}:controller", "--format=json"]).stdout,
+        context="juju status",
     )
     instance_id = ((status.get("machines") or {}).get("0") or {}).get("instance-id")
     if isinstance(instance_id, str) and instance_id:
@@ -490,7 +495,9 @@ def _ensure_controller(config: LocalJujuConfig, resources: ResourceConfig) -> No
     controller_file = state / "controller"
     owner_file = state / "terraform-owner"
 
-    controllers = json.loads(run_cmd(["juju", "controllers", "--format=json"]).stdout)
+    controllers = parse_json(
+        run_cmd(["juju", "controllers", "--format=json"]).stdout, context="juju controllers"
+    )
     controller_uuid = (controllers.get("controllers") or {}).get(controller, {}).get("uuid")
     if not controller_uuid:
         if controller_file.is_file():
@@ -502,7 +509,9 @@ def _ensure_controller(config: LocalJujuConfig, resources: ResourceConfig) -> No
         if resources.controller_constraints:
             bootstrap_cmd.extend(["--bootstrap-constraints", resources.controller_constraints])
         run_cmd(bootstrap_cmd, capture=False)
-        controllers = json.loads(run_cmd(["juju", "controllers", "--format=json"]).stdout)
+        controllers = parse_json(
+            run_cmd(["juju", "controllers", "--format=json"]).stdout, context="juju controllers"
+        )
         controller_uuid = (controllers.get("controllers") or {}).get(controller, {}).get("uuid")
         if not controller_uuid:
             raise LocalJujuError(f"Could not read UUID for newly bootstrapped '{controller}'.")
@@ -571,7 +580,10 @@ def _register_k8s_cloud(
     for target in ("client", "controller"):
         target_args = ["--client"] if target == "client" else ["--controller", controller]
         clouds = (
-            json.loads(run_cmd(["juju", "clouds", *target_args, "--all", "--format=json"]).stdout)
+            parse_json(
+                run_cmd(["juju", "clouds", *target_args, "--all", "--format=json"]).stdout,
+                context="juju clouds",
+            )
             or {}
         )
         if cloud not in clouds:
@@ -579,8 +591,9 @@ def _register_k8s_cloud(
                 ["juju", "add-k8s", cloud, *target_args, *storage_args],
                 input_text=kubeconfig_text,
             )
-        shown = json.loads(
-            run_cmd(["juju", "show-cloud", cloud, *target_args, "--format=json"]).stdout
+        shown = parse_json(
+            run_cmd(["juju", "show-cloud", cloud, *target_args, "--format=json"]).stdout,
+            context="juju show-cloud",
         )
         cloud_info = shown[0] if isinstance(shown, list) and shown else {}
         endpoint_ok = cloud_info.get("endpoint") == endpoint
@@ -591,8 +604,9 @@ def _register_k8s_cloud(
                 "(and localhost region on controller)."
             )
 
-    creds = json.loads(
-        run_cmd(["juju", "credentials", cloud, "--controller", controller, "--format=json"]).stdout
+    creds = parse_json(
+        run_cmd(["juju", "credentials", cloud, "--controller", controller, "--format=json"]).stdout,
+        context="juju credentials",
     )
     cloud_creds = ((creds.get("controller-credentials") or {}).get(cloud) or {}).get(
         "cloud-credentials"

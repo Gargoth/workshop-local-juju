@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from workshop_local_juju.config import LocalJujuConfig
 
@@ -70,15 +70,28 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def atomic_write(path: Path, content: str) -> None:
-    """Atomically write a private text file in its parent directory."""
+def parse_json(raw: str, *, context: str) -> Any:
+    """Parse JSON from an external command, raising LocalJujuError on malformed output."""
+    try:
+        return json.loads(raw)
+    except ValueError as error:
+        raise LocalJujuError(f"Cannot parse {context} JSON output.") from error
+
+
+def atomic_write(path: Path, content: str | bytes) -> None:
+    """Atomically write a private file in its parent directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.chmod(tmp_path, 0o600)
-            handle.write(content)
+        if isinstance(content, bytes):
+            with os.fdopen(fd, "wb") as handle:
+                os.chmod(tmp_path, 0o600)
+                handle.write(content)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.chmod(tmp_path, 0o600)
+                handle.write(content)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
-import json
 import os
 import re
 import signal
@@ -20,6 +20,7 @@ from workshop_local_juju.state import (
     StateLock,
     check_controller,
     check_environment,
+    parse_json,
     require_bootstrapped,
     run_cmd,
 )
@@ -125,13 +126,15 @@ def rewrite_response_headers(raw_head: bytes, target_host: str, proxy_origin: st
         if lower.startswith(b"location:"):
             name, _, value = line.partition(b":")
             location = value.strip().decode("latin-1")
-            parts = urlsplit(location)
             try:
+                parts = urlsplit(location)
                 port = parts.port
             except ValueError:
+                parts = None
                 port = -1
             if (
-                parts.scheme in ("http", "https")
+                parts is not None
+                and parts.scheme in ("http", "https")
                 and (parts.hostname or "").lower() == target_host.lower()
                 and port in (None, 80, 443)
             ):
@@ -203,10 +206,15 @@ async def _proxy_connection(
         print(f"proxy ({target_host}): {error}", file=sys.stderr, flush=True)
         if not sent_headers and not client_writer.is_closing():
             client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            with contextlib.suppress(OSError):
+                await client_writer.drain()
     finally:
-        client_writer.close()
-        if upstream_writer is not None:
-            upstream_writer.close()
+        writers = [w for w in (client_writer, upstream_writer) if w is not None]
+        for writer in writers:
+            writer.close()
+        for writer in writers:
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
 
 
 async def serve_proxy(
@@ -223,6 +231,8 @@ async def serve_proxy(
     ssl_ctx = ssl.create_default_context(cadata=ca_pem)
     servers: list[asyncio.Server] = []
     active_tasks: set[asyncio.Task[None]] = set()
+    loop = asyncio.get_running_loop()
+    registered_signals: list[signal.Signals] = []
     print("Browser proxy listening (press Ctrl-C to stop):", flush=True)
     try:
         for index, hostname in enumerate(hostnames):
@@ -245,11 +255,13 @@ async def serve_proxy(
             print(f"  {origin}/  ->  https://{hostname}/", flush=True)
 
         stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
+            registered_signals.append(sig)
         await stop.wait()
     finally:
+        for sig in registered_signals:
+            loop.remove_signal_handler(sig)
         for server in servers:
             server.close()
         # Python 3.12's Server.wait_closed() blocks until active handlers finish.
@@ -267,7 +279,7 @@ def _load_validated_outputs(
         ["terraform", f"-chdir={config.terraform_dir}", "output", "-json"],
         cwd=config.root,
     ).stdout
-    all_outputs = json.loads(raw)
+    all_outputs = parse_json(raw, context="terraform output")
     if not isinstance(all_outputs, dict):
         raise LocalJujuError("Unexpected Terraform output JSON.")
 
@@ -316,7 +328,9 @@ def run_access(config: LocalJujuConfig, *, proxy: bool = False) -> None:
                 "Missing Terraform state; run 'workshop run juju -- deploy' first."
             )
         vm_ip, haproxy_ip, ports, hostnames, certificate = _load_validated_outputs(config)
-        addresses = json.loads(run_cmd(["ip", "-j", "-4", "address", "show"]).stdout)
+        addresses = parse_json(
+            run_cmd(["ip", "-j", "-4", "address", "show"]).stdout, context="ip address"
+        )
         local_addresses = {
             info["local"] for iface in addresses for info in iface.get("addr_info", [])
         }
@@ -356,12 +370,18 @@ def run_access(config: LocalJujuConfig, *, proxy: bool = False) -> None:
         table = access_cfg.nft_table
         owner = config.nft_owner_comment
         exists = (
-            find_nft_table(json.loads(run_cmd([*nft, "-j", "list", "tables"]).stdout), table)
+            find_nft_table(
+                parse_json(run_cmd([*nft, "-j", "list", "tables"]).stdout, context="nftables"),
+                table,
+            )
             is not None
         )
         if exists:
             verify_owned_table(
-                json.loads(run_cmd([*nft, "-j", "list", "table", "ip", table]).stdout),
+                parse_json(
+                    run_cmd([*nft, "-j", "list", "table", "ip", table]).stdout,
+                    context="nftables",
+                ),
                 table,
                 owner,
             )

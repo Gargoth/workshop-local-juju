@@ -109,7 +109,6 @@ def _prepare(config: LocalJujuConfig) -> list[ResolvedArtifact]:
         raise LocalJujuError(
             "Local charm and rock artifacts require an amd64 (x86_64) environment."
         )
-    require_bootstrapped(config)
     artifacts = resolve_artifacts(config)
     check_controller(config, claim=True)
     run_cmd(

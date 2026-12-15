@@ -82,7 +82,8 @@ def stage_and_deploy_charm(
     finally:
         try:
             shutil.rmtree(staging_dir)
-        except OSError:
+        except OSError as error:
+            print(f"stage-charm: cleanup failed for {staging_dir}: {error}", file=sys.stderr)
             if exit_code == 0:
                 exit_code = 1
     return exit_code
